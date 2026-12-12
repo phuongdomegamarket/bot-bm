@@ -84,6 +84,11 @@ SESSION_TTL_SECONDS = 25 * 60
 # once as the balance change it caused.  They land within seconds of each
 # other, so a card row this close to a balance row is the same transaction.
 CARD_SIBLING_SECONDS = 120
+# Consecutive GW200 failures before a storm is treated as an account flag:
+# the 2026-11-14 log shows the 2/5/10 s retry cycle grinding for ~95 minutes
+# with zero successes - past this point only waiting helps (login storms
+# deepen the flag, see memory/mbbank-account-level-throttle).
+STORM_STREAK_THRESHOLD = 10
 # The balance row of a foreign currency card spend carries the original card
 # amount in its description: "RetailVisa-603156-4.43-USD-63086216...".
 _CARD_TOKEN_RE = re.compile(r"(\d+(?:\.\d+)?)-([A-Z]{3})\b")
@@ -180,8 +185,20 @@ class MBTracker:
         self._last_history_at: float = 0.0
         self._last_change_at: float = time.monotonic()
         self._last_call_at: float = 0.0
+        # consecutive transient-GW200 failures (reset on any non-GW200 outcome)
+        self._gw200_streak: int = 0
         self.paused = False
         self._first_poll = True
+        # Push-style kick: a phone-side nudge (the bank's FCM nudge recreated
+        # via an automation app) sets this event so run_forever polls the
+        # inbox immediately instead of waiting out the poll interval.
+        self._kick = asyncio.Event()
+        # The loop kick() must schedule on; Event._loop stays None until the
+        # first await, so capture it here (None when constructed task-side).
+        try:
+            self._loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._loop = None
         self.stats: dict[str, Any] = {
             "polls": 0,
             "errors": 0,
@@ -433,22 +450,45 @@ class MBTracker:
         except MBBankAPIError as exc:
             if not self._is_transient_gw200(exc):
                 raise
-            for wait in (2.0, 5.0, 10.0):
-                self._log("info", f"GW200 thoáng qua, thử lại sau {wait:.0f}s...")
-                await asyncio.sleep(wait)
-                await self._throttle()
-                try:
-                    return await fn(**kwargs)
-                except CryptoVerifyError:
-                    if self.mb is not None:
-                        for attribute in ("_wasm", "_wasm_cache"):
-                            if hasattr(self.mb, attribute):
-                                setattr(self.mb, attribute, None)
+            # The 2026-11-14 storm cycled the 2/5/10 s retries for 106 minutes
+            # (~95 errors, 3 calls per cycle).  Once the streak is long the
+            # account flag is set and only waiting helps - stretch the retry
+            # waits so the storm burns one call every 8 min instead of three
+            # calls per 79 s.
+            wait = self._storm_wait()
+            if wait is None:
+                for storm_wait in (2.0, 5.0, 10.0):
+                    self._log("info", f"GW200 thoáng qua, thử lại sau {storm_wait:.0f}s...")
+                    await asyncio.sleep(storm_wait)
                     await self._throttle()
-                    return await fn(**kwargs)
-                except MBBankAPIError as retry_exc:
-                    if not self._is_transient_gw200(retry_exc):
-                        raise retry_exc
+                    try:
+                        return await fn(**kwargs)
+                    except CryptoVerifyError:
+                        if self.mb is not None:
+                            for attribute in ("_wasm", "_wasm_cache"):
+                                if hasattr(self.mb, attribute):
+                                    setattr(self.mb, attribute, None)
+                        await self._throttle()
+                        return await fn(**kwargs)
+                    except MBBankAPIError as retry_exc:
+                        if not self._is_transient_gw200(retry_exc):
+                            raise retry_exc
+                raise exc
+            self._log("info", f"GW200 kéo dài (streak={self._gw200_streak}), chờ {wait:.0f}s...")
+            await asyncio.sleep(wait)
+            await self._throttle()
+            try:
+                return await fn(**kwargs)
+            except CryptoVerifyError:
+                if self.mb is not None:
+                    for attribute in ("_wasm", "_wasm_cache"):
+                        if hasattr(self.mb, attribute):
+                            setattr(self.mb, attribute, None)
+                await self._throttle()
+                return await fn(**kwargs)
+            except MBBankAPIError as retry_exc:
+                if not self._is_transient_gw200(retry_exc):
+                    raise retry_exc
             raise exc
 
     def _is_transient_gw200(self, exc: MBBankAPIError) -> bool:
@@ -461,8 +501,28 @@ class MBTracker:
         """
         text = str(exc)
         if "time_to_live" in text:
+            self._gw200_streak = 0
             return False
-        return exc.code == "GW200"
+        if getattr(exc, "code", None) == "GW200":
+            self._gw200_streak += 1
+            return True
+        self._gw200_streak = 0
+        return False
+
+    def _storm_wait(self) -> Optional[float]:
+        """Retry stretch for a long GW200 streak, or None for the normal one.
+
+        Live log 2026-11-14: after ~10 minutes of consecutive GW200 the
+        account flag was set and the 2/5/10 s cycle kept hammering (3 calls
+        per ~79 s) for another ~95 minutes.  Past STORM_STREAK_THRESHOLD the
+        account flag is already set - the only thing that helps is waiting,
+        so each retry round sleeps minutes instead of seconds.
+        """
+        if self._gw200_streak < STORM_STREAK_THRESHOLD:
+            return None
+        storm_waits = (120.0, 240.0, 480.0)
+        index = min((self._gw200_streak - STORM_STREAK_THRESHOLD) // 3, len(storm_waits) - 1)
+        return storm_waits[index]
 
     async def _ensure_fresh_login(self) -> None:
         """Re-login before the bank's 30 minute session TTL kills the session.
@@ -480,6 +540,21 @@ class MBTracker:
             return
         logged_at = getattr(mb, "_logged_in_at", None)
         if logged_at and (time.time() - logged_at) >= SESSION_TTL_SECONDS:
+            # Route the proactive refresh through the same anti-login-storm
+            # gate as _recover: during a GW200 storm this would otherwise add
+            # a fresh login every 25 minutes on top of the storm retries, and
+            # extra logins are exactly what deepens the account flag.
+            now_mono = time.monotonic()
+            last = getattr(self, "_last_relogin_at", 0.0)
+            gap = getattr(self, "_relogin_gap", 300.0)
+            if now_mono - last < gap:
+                self._flog(
+                    "warning",
+                    f"Bỏ qua đăng nhập lại định kỳ (chống login-storm, chờ "
+                    f"{gap / 60:.0f} phút giữa các lần)",
+                )
+                return
+            self._last_relogin_at = now_mono
             self._log("info", "Phiên MB sắp hết hạn (TTL 30 phút), đăng nhập lại...")
             await mb.login()
 
@@ -555,6 +630,7 @@ class MBTracker:
         await self._ensure_fresh_login()
 
         now_mono = time.monotonic()
+        now = datetime.now()
         account = None
         balance_changed = False
         need_balance = (
@@ -563,17 +639,38 @@ class MBTracker:
         )
         if need_balance:
             self._last_balance_at = now_mono
-            balance_response = await self._call(self.mb.getBalance)
-            account = self._select_account(balance_response)
-            account_no = account.acctNo if account is not None else self.account_no
-            if account_no:
-                self._account_no_cache = account_no
-            current = account.currentBalance if account is not None else None
-            balance_changed = current is not None and current != self._last_balance
-            if current is not None:
-                self._last_balance = current
-            if balance_changed:
-                self._last_change_at = now_mono
+            # Inbox FIRST, balance second: the inbox is the primary realtime
+            # signal, and when the balance call fails the inbox read would
+            # otherwise never run this cycle.
+            rows = await self._call(
+                self.mb.getNotifications,
+                from_date=now - timedelta(days=NOTIFICATION_WINDOW_DAYS),
+                to_date=now + timedelta(days=1),
+            )
+            balance_response = None
+            try:
+                balance_response = await self._call(self.mb.getBalance)
+            except MBBankAPIError as balance_exc:
+                # Balance is a secondary signal: the 2026-11-14 storm shows
+                # the inbox can answer while other calls GW200 (08:45:50 two
+                # txs landed mid-storm).  A balance failure must not discard
+                # the transactions already read this cycle - log and ride on
+                # the previous balance.
+                self._log(
+                    "warning",
+                    f"Lấy số dư lỗi (bỏ qua, inbox vẫn chạy): {balance_exc}",
+                )
+            if balance_response is not None:
+                account = self._select_account(balance_response)
+                account_no = account.acctNo if account is not None else self.account_no
+                if account_no:
+                    self._account_no_cache = account_no
+                current = account.currentBalance if account is not None else None
+                balance_changed = current is not None and current != self._last_balance
+                if current is not None:
+                    self._last_balance = current
+                if balance_changed:
+                    self._last_change_at = now_mono
         balance = self._last_balance
         account_no = self._account_no_cache or self.account_no
 
@@ -581,12 +678,14 @@ class MBTracker:
         dirty = False
 
         # ---- primary signal: the bank's notification inbox
-        now = datetime.now()
-        rows = await self._call(
-            self.mb.getNotifications,
-            from_date=now - timedelta(days=NOTIFICATION_WINDOW_DAYS),
-            to_date=now + timedelta(days=1),
-        )
+        # (already fetched above when the balance refresh ran this cycle)
+        if not need_balance:
+            now = datetime.now()
+            rows = await self._call(
+                self.mb.getNotifications,
+                from_date=now - timedelta(days=NOTIFICATION_WINDOW_DAYS),
+                to_date=now + timedelta(days=1),
+            )
         events = [e for e in parse_notifications(rows) if self._is_tracked(e)]
         events.sort(key=lambda e: e.sort_key)
         # a zero-amount row means the GD segment did not parse: its refNo
@@ -710,6 +809,19 @@ class MBTracker:
         idle = (time.monotonic() - self._last_change_at) >= self.idle_after
         return self.idle_interval if idle else self.poll_interval
 
+    def kick(self) -> None:
+        """Wake the poll loop now (called by the phone-side nudge endpoint).
+
+        Thread-safe: the Flask thread has no loop, so schedule the set() on
+        the loop the tracker task lives in.  Inside the loop itself a plain
+        set() is enough (and required when the loop is not yet running).
+        """
+        loop = getattr(self, "_loop", None)
+        if loop is not None and loop.is_running():
+            loop.call_soon_threadsafe(self._kick.set)
+        else:
+            self._kick.set()
+
     # ------------------------------------------------------------------ loop
 
     async def run_forever(
@@ -727,6 +839,9 @@ class MBTracker:
             try:
                 result = await self.poll()
                 backoff = 1.0
+                # A clean poll proves the storm is over (or was never one):
+                # reset the streak so normal 2/5/10 s retries resume next time.
+                self._gw200_streak = 0
                 if result["transactions"]:
                     self._flog(
                         "success",
@@ -750,7 +865,14 @@ class MBTracker:
                         f"inbox={self.stats['inbox_rows']} "
                         f"errors={self.stats['errors']}",
                     )
-                await asyncio.sleep(interval)
+                # Poll on interval, but a kick (phone nudge) ends the wait
+                # early - the app-like path: push wakes us, we fetch.
+                try:
+                    await asyncio.wait_for(self._kick.wait(), timeout=interval)
+                    self._kick.clear()
+                    self._flog("info", "Nhận nudge từ điện thoại, poll ngay")
+                except asyncio.TimeoutError:
+                    pass
             except asyncio.CancelledError:
                 self._flog("error", "run_forever bị CANCELLED - task đã bị hủy")
                 raise
@@ -825,8 +947,12 @@ class MBTracker:
                 return
             try:
                 await login()
+                # _flog too: the 2026-11-14 storm left five silent re-logins
+                # in the file log because this path only wrote to the queue.
+                self._flog("info", "Đã đăng nhập lại MB thành công")
                 self._log("info", "Đã đăng nhập lại MB thành công")
             except Exception as auth_exc:
+                self._flog("error", f"Đăng nhập lại thất bại: {auth_exc}")
                 self._log("error", f"Đăng nhập lại thất bại: {auth_exc}")
 
 

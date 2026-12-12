@@ -8,3 +8,4 @@ bot-bm
 tracker.log
 bot_stdout.log
 bot_stderr.log
+.fcm_credentials.json
