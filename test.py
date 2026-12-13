@@ -1,16 +1,20 @@
 import datetime
 
+import aiohttp
+
 import bm_lib
+import asyncio
+from bm_lib.http import create_mb_session
 
 
-def main():
+async def main():
     username = input("Enter your username: ")
     password = input("Enter your password: ")
 
     mb = bm_lib.MBBank(username=username, password=password)
-
+    await mb._authenticate()
     # Get the main account balance and info to find the account number
-    balance_info = mb.getBalance()
+    balance_info =await mb.getBalance()
     if not balance_info.acct_list:
         print("No accounts found.")
         return
@@ -53,5 +57,30 @@ def main():
             print(f"{str(date):<20} | {str(amount):<15} | {description}")
 
 
-if __name__ == "__main__":
-    main()
+async def tes():
+    headers = {
+        "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:162.0) Gecko/20100101 Firefox/162.0",
+        "Authorization": "Basic RU1CUkVUQUlMV0VCOlNEMjM0ZGZnMzQlI0BGR0AzNHNmc2RmNDU4NDNm",
+        "App": "MB_WEB",
+        "Content-Type": "application/json; charset=utf-8",
+    }
+    payload = {
+        "sessionId": "",
+        "refNo": "anonymou-2026121309073",
+        "deviceIdCommon": "abi2jojr-mbib-0000-0000-2026121309073",
+    }
+    async with create_mb_session(
+        timeout=aiohttp.ClientTimeout(total=30),
+    ) as session:
+        async with session.post(
+            "https://online.mbbank.com.vn/api/retail-internetbankingms/getCaptchaImage",
+            headers=headers,
+            json=payload,
+        ) as response:
+            response.raise_for_status()
+            data = await response.json()
+            print(data)
+            assert data["result"]["responseCode"] == "00", data["result"]
+            print(response.status, data["result"])
+
+asyncio.run(tes())

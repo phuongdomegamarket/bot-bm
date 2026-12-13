@@ -40,7 +40,6 @@ import hashlib
 import json
 import os
 import random
-import ssl
 import time
 from datetime import datetime
 from typing import Any, Callable, Optional
@@ -49,6 +48,7 @@ import aiohttp
 
 from bm_lib.capcha_ocr import CapchaOCR
 from bm_lib.errors import CapchaError, CryptoVerifyError, MBBankAPIError
+from bm_lib.http import create_mb_session
 from bm_lib.modals.balance import BalanceResponseModal
 from bm_lib.modals.transaction_history import TransactionHistoryResponseModal
 from bm_lib.wasm_helper import wasm_encrypt
@@ -189,15 +189,13 @@ class MBClient:
 
     async def _ensure_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
-            ssl_ctx = ssl.create_default_context()
-            ssl_ctx.set_ciphers("DEFAULT:@SECLEVEL=1")
-            connector = aiohttp.TCPConnector(
-                ssl=ssl_ctx, limit=8, ttl_dns_cache=300, keepalive_timeout=60
-            )
-            self._session = aiohttp.ClientSession(
-                connector=connector,
+            self._session = create_mb_session(
                 timeout=aiohttp.ClientTimeout(total=self.timeout),
                 cookie_jar=aiohttp.CookieJar(unsafe=False),
+                connector_kwargs={
+                    "limit": 8,
+                    "ttl_dns_cache": 300,
+                },
             )
         return self._session
 

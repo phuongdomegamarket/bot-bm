@@ -8,6 +8,8 @@ from urllib.parse import unquote
 import aiohttp
 import base64,re
 
+from bm_lib.http import create_mb_session
+
 
 
 async def login(user,password):
@@ -32,8 +34,8 @@ async def login(user,password):
         'user-agent':'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:125.0) Gecko/20100101 Firefox/125.0',
         'Deviceid':deviceId
       }
-      async with aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar()) as session:
-        async with session.post(url,headers=headers,json=data) as res:
+      async with create_mb_session(cookie_jar=aiohttp.CookieJar()) as mb_session, aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar()) as session:
+        async with mb_session.post(url,headers=headers,json=data) as res:
           js=await res.json()
           imgdata = base64.b64decode(js['imageString'])
           filename = 'captcha.jpg'  # I assume you have a way of picking unique filenames
@@ -63,7 +65,7 @@ async def login(user,password):
                     captcha=text.strip().replace(' ','')
                     data={"userId":user,"password":password,"captcha":captcha,"ibAuthen2faString":"d94f855ee10ccd70171ce81c879e3643","sessionId":None,"refNo":"59f482789f35c9b1d2c7ca80516043ad-2024050710134545","deviceIdCommon":deviceId}
                     #print(captcha)
-                    async with session.post('https://online.mbbank.com.vn/api/retail_web/internetbanking/v2.0/doLogin',headers=headers,json=data) as res:
+                    async with mb_session.post('https://online.mbbank.com.vn/api/retail_web/internetbanking/v2.0/doLogin',headers=headers,json=data) as res:
                       js=(await res.json())
                       #print(js)
                       if res.status<400 and js['result']['ok']==True:
@@ -97,7 +99,7 @@ async def getTransaction(headers,deviceId,sessionId,userId,cards):
   ref=year+month+day+hour+minute+second+minisecond
   url='https://online.mbbank.com.vn/api/retail-transactionms/transactionms/get-account-transaction-history'
   data={"accountNo":accNo,"fromDate":f"{day}/{month}/{year}","toDate":f"{day}/{month}/{year}","sessionId":sessionId,"refNo":userId+"-"+ref,"deviceIdCommon":deviceId}
-  async with aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar()) as session:
+  async with create_mb_session(cookie_jar=aiohttp.CookieJar()) as session:
     async with session.post(url,headers=headers,json=data) as res:
       js=await res.json()
       if res.status<400 and js['result']['ok']==True:

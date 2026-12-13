@@ -3,6 +3,7 @@ requests
 bs4
 discord
 aiohttp
+certifi
 msgpack
 flask
 httpx
