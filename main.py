@@ -18,6 +18,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 from datetime import datetime, timedelta
 
 import aiohttp
@@ -30,7 +31,9 @@ from discord.utils import get
 from dotenv import load_dotenv
 
 import bm_lib
+import fcm_mcs
 import server
+from bm_lib.modals.transaction_history import Transaction
 from bm_tracker import MBTracker, thread_ref_no
 import voice_announcer as va
 from guild import *
@@ -159,6 +162,39 @@ def myStyle(log_queue):
                             ("error", f"Không đăng nhập được MB: {start_error}")
                         )
                         continue
+                    # expose the tracker to the HTTP thread for /nudge
+                    server.register_tracker(tracker)
+
+                    async def on_push_tx(transactions):
+                        """Android tray push -> Discord thread ngay, mark_seen
+                        để vòng poll sau đó không post trùng."""
+                        for t in transactions:
+                            tx = Transaction(**{k: v for k, v in t.items() if not k.startswith("_")})
+                            try:
+                                await post_transaction(basic_for_tx(tx), tx)
+                            except Exception as error:
+                                log_queue.put(("error", f"push_tx: {error}"))
+
+                    def basic_for_tx(tx):
+                        for g in client.guilds:
+                            if g.name.lower() == "phượng đỏ mega":
+                                for channel in g.channels:
+                                    if channel.name == MAIN_CHANNEL:
+                                        return channel
+                        return None
+
+                    server.register_push_tx_handler(on_push_tx)
+                    # FCM/MCS nudge listener (bank push -> tracker.kick).
+                    # Safe no-op until .fcm_credentials.json exists AND the
+                    # token is accepted by the bank (SMS OTP step).
+                    mcs_listener = fcm_mcs.McsListener(
+                        on_push=lambda _info: tracker.kick(),
+                        log=lambda lvl, msg: (
+                            log_queue.put((lvl, msg)),
+                            tracker._flog(lvl, msg),
+                        ),
+                    )
+                    mcs_listener.start()
                     await seed_seen_from_threads(guild)
                     tracker_task = asyncio.create_task(
                         tracker.run_forever(handle_new_transactions)
@@ -394,6 +430,21 @@ def myStyle(log_queue):
             await ann.stop()
         voice_announcers.clear()
         await interaction.response.send_message("Voice TTS stopped")
+
+    @client.tree.command()
+    async def nudge(interaction: discord.Interaction):
+        """Kích poll giao dịch ngay lập tức (khi iPhone tắt / ngoài LAN)."""
+        if tracker is None:
+            await interaction.response.send_message(
+                "Tracker chưa sẵn sàng — chưa đăng nhập MB."
+            )
+            return
+        # Cùng cơ chế với /nudge HTTP: một kick = một poll ngay, không thêm
+        # call ngân hàng ngoài lượt poll đó (an toàn rate limit).
+        tracker.kick()
+        await interaction.response.send_message(
+            "Đã kích poll giao dịch ngay (fallback poll vẫn chạy 4-6s)."
+        )
 
     client.run(os.environ.get("botToken"))
 

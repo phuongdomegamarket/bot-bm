@@ -3,12 +3,12 @@ import base64
 import concurrent.futures
 import datetime
 import hashlib
-import ssl
 import typing
 
 import aiohttp
 
 from bm_lib.capcha_ocr import CapchaProcessing
+from bm_lib.http import create_mb_session
 from bm_lib.errors import (
     BankNotFoundError,
     CapchaError,
@@ -97,17 +97,13 @@ class MBBankAsync(MBBank):
             self.timeout = None
 
     def _create_session(self) -> aiohttp.ClientSession:
-        ssl_ctx = ssl.create_default_context()
-        ssl_ctx.set_ciphers(
-            "DEFAULT:@SECLEVEL=1"
-        )  # make it look like a normal browser request or requests
-        connector = aiohttp.TCPConnector(ssl=ssl_ctx)
-        session_args = {
-            "connector": connector,
-        }
-        if self.timeout is not None:
-            session_args["timeout"] = self.timeout
-        return aiohttp.ClientSession(**session_args)
+        return create_mb_session(
+            timeout=self.timeout,
+            connector_kwargs={
+                "limit": 8,
+                "ttl_dns_cache": 300,
+            },
+        )
 
     async def _get_wasm_file(self):
         if self._wasm_cache is not None:
