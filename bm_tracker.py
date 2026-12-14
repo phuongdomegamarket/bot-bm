@@ -1,4 +1,4 @@
-"""Realtime tracking for MB Bank accounts.
+﻿"""Realtime tracking for MB Bank accounts.
 
 The MB native app feels realtime because the bank pushes FCM notifications
 into the APK and the app then reads the bank's own notification inbox.  That
