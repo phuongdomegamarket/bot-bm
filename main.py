@@ -9,6 +9,7 @@ except RuntimeError:
 
 import threading
 import json
+from decimal import Decimal, InvalidOperation
 import locale
 import os
 import queue
@@ -64,6 +65,23 @@ pause_watching = False
 
 # Discord log channel ID for system logs (separate from transaction channel)
 DISCORD_LOG_CHANNEL_ID = os.environ.get("DISCORD_LOG_CHANNEL_ID")
+DISCORD_ADMIN_IDS = {
+    value.strip() for value in os.environ.get("DISCORD_ADMIN_IDS", "").split(",")
+    if value.strip()
+}
+
+
+def slash_command_allowed(interaction: discord.Interaction) -> bool:
+    """Restrict operational commands to configured Discord user/role IDs.
+
+    An unset allow-list preserves existing deployments; production instances
+    should set DISCORD_ADMIN_IDS explicitly. Status remains read-only.
+    """
+    if not DISCORD_ADMIN_IDS:
+        return True
+    user_id = str(interaction.user.id)
+    role_ids = {str(role.id) for role in getattr(interaction.user, "roles", [])}
+    return user_id in DISCORD_ADMIN_IDS or bool(role_ids & DISCORD_ADMIN_IDS)
 
 # ---------------------------------------------------------------------------
 # Client and lifecycle
@@ -130,6 +148,13 @@ def correctSingleQuoteJSON(s):
 
 INFO = False
 
+
+def format_amount(value) -> str:
+    try:
+        number = Decimal(str(value).replace(',', ''))
+        return format(number.normalize(), ",f")
+    except (InvalidOperation, ValueError):
+        return str(value)
 
 @client.event
 async def on_ready():
@@ -225,10 +250,9 @@ async def on_ready():
                 async def on_push_tx(transactions):
                     for t in transactions:
                         tx = Transaction(**{k: v for k, v in t.items() if not k.startswith("_")})
-                        try:
-                            await post_transaction(basic_for_tx(tx), tx)
-                        except Exception as error:
-                            emit_log(log_queue, "error", f"push_tx: {error}")
+                        if not tx.accountNo.isdigit() or tx.accountNo not in ACCOUNTS:
+                            tx.accountNo = next((a for a in ACCOUNTS if mask_account(a) == tx.accountNo), tx.accountNo)
+                        await post_transaction(basic_for_tx(tx), tx)
 
                 def basic_for_tx(tx):
                     for g in client.guilds:
@@ -329,6 +353,7 @@ async def handle_new_transactions(transactions, result):
             await post_transaction(basic, transaction)
         except Exception as error:
             emit_log(log_queue, "error", f"Lỗi tạo thread: {error}")
+            continue
         text = va.voice_text_for(transaction)
         if text:
             for ann in voice_announcers:
@@ -342,7 +367,7 @@ async def post_transaction(basic, transaction):
         if transaction.creditAmount != "0"
         else transaction.debitAmount
     )
-    amount = f"{int(amount):,}"
+    amount = format_amount(amount)
     sign = "+" if transaction.creditAmount != "0" else "-"
     description = transaction.description
     transactionAt = transaction.transactionDate
@@ -375,7 +400,7 @@ async def post_transaction(basic, transaction):
             + "**"
         )
     try:
-        balance = f"{int(transaction.availableBalance):,}"
+        balance = format_amount(transaction.availableBalance)
     except (TypeError, ValueError):
         balance = str(transaction.availableBalance)
     thread = await basic.create_thread(
@@ -426,6 +451,9 @@ async def getTransMb(guild):
 
 @client.tree.command()
 async def stop_instance(interaction: discord.Interaction):
+    if not slash_command_allowed(interaction):
+        await interaction.response.send_message("Bạn không có quyền thao tác bot", ephemeral=True)
+        return
     global pause_watching
     pause_watching = True
     tracker = client._tracker
@@ -441,6 +469,9 @@ async def stop_instance(interaction: discord.Interaction):
 async def pause_watching_transactions(
     interaction: discord.Interaction, bot_id: str
 ):
+    if not slash_command_allowed(interaction):
+        await interaction.response.send_message("Bạn không có quyền thao tác bot", ephemeral=True)
+        return
     global pause_watching
     tracker = client._tracker
     if int(bot_id) == client.user.id:
@@ -454,6 +485,9 @@ async def pause_watching_transactions(
 
 @client.tree.command()
 async def resume_watching_transactions(interaction: discord.Interaction):
+    if not slash_command_allowed(interaction):
+        await interaction.response.send_message("Bạn không có quyền thao tác bot", ephemeral=True)
+        return
     global pause_watching
     tracker = client._tracker
     supervisor = client._supervisor
@@ -476,6 +510,9 @@ async def resume_watching_transactions(interaction: discord.Interaction):
 
 @client.tree.command()
 async def stop_voice(interaction: discord.Interaction):
+    if not slash_command_allowed(interaction):
+        await interaction.response.send_message("Bạn không có quyền thao tác bot", ephemeral=True)
+        return
     for ann in voice_announcers:
         await ann.stop()
     voice_announcers.clear()
@@ -484,6 +521,9 @@ async def stop_voice(interaction: discord.Interaction):
 
 @client.tree.command()
 async def nudge(interaction: discord.Interaction):
+    if not slash_command_allowed(interaction):
+        await interaction.response.send_message("Bạn không có quyền thao tác bot", ephemeral=True)
+        return
     tracker = client._tracker
     supervisor = client._supervisor
     if tracker is None:
@@ -526,6 +566,9 @@ async def status(interaction: discord.Interaction):
 @client.tree.command()
 async def test_log_discord(interaction: discord.Interaction):
     """Send a test log message to the Discord log channel."""
+    if not slash_command_allowed(interaction):
+        await interaction.response.send_message("Bạn không có quyền thao tác bot", ephemeral=True)
+        return
     if not DISCORD_LOG_CHANNEL_ID:
         await interaction.response.send_message("DISCORD_LOG_CHANNEL_ID not configured")
         return
@@ -533,66 +576,163 @@ async def test_log_discord(interaction: discord.Interaction):
     await interaction.response.send_message("Test log sent to Discord log channel")
 
 
-try:
-    client.run(os.environ.get("botToken"))
-finally:
-    # Cleanup Discord log handler and supervisor
-    if client._discord_log_handler:
-        asyncio.run(client._discord_log_handler.stop())
-    if client._supervisor:
-        asyncio.run(client._supervisor.stop())
-    # Clean up pid file
-    pid_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".bot_pid")
+# =====================================================================
+# Composition root: Discord bot runner + Streamlit UI
+# Separates blocking client.run() from Streamlit rendering.
+# =====================================================================
+
+_BOT_RUNNER: dict[str, Any] = {
+    "thread": None,
+    "loop": None,
+    "started": False,
+    "stop_event": None,
+}
+
+
+async def _run_discord_bot(log_queue: queue.Queue, stop_event: asyncio.Event) -> None:
+    """Run the Discord client inside the given event loop until stop_event is set."""
+    bot_token = os.environ.get("botToken")
+    if not bot_token:
+        emit_log(log_queue, "error", "botToken không có trong .env")
+        return
+
+    bot_task = asyncio.create_task(client.start(bot_token))
+    stop_task = asyncio.create_task(stop_event.wait())
     try:
-        os.remove(pid_file)
-    except Exception:
-        pass
-
-
-def run_bot_forever(log_queue):
-    retry_count = 0
-    while True:
+        done, _ = await asyncio.wait(
+            {bot_task, stop_task}, return_when=asyncio.FIRST_COMPLETED
+        )
+        if stop_task in done:
+            await client.close()
+            if not bot_task.done():
+                bot_task.cancel()
+                try:
+                    await bot_task
+                except asyncio.CancelledError:
+                    pass
+        else:
+            await bot_task
+    except asyncio.CancelledError:
+        emit_log(log_queue, "info", "Discord bot task cancelled")
+        raise
+    except Exception as exc:
+        emit_log(log_queue, "error", f"Discord bot stopped: {exc}")
+    finally:
+        stop_task.cancel()
+        if not bot_task.done():
+            bot_task.cancel()
+            try:
+                await bot_task
+            except (asyncio.CancelledError, Exception):
+                pass
+        # Cleanup runs on the bot's event loop
+        if client._discord_log_handler:
+            await client._discord_log_handler.stop()
+        if client._supervisor:
+            await client._supervisor.stop()
+        pid_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".bot_pid")
         try:
-            emit_log(log_queue, "info", f"Khởi động bot (lần thử #{retry_count + 1})")
-            # The actual bot run happens via client.run() above which is blocking
-            # This function is kept for the thread entry point
+            os.remove(pid_file)
+        except Exception:
             pass
-        except SystemExit as e:
-            emit_log(log_queue, "error", f"Bot bị SystemExit: {e}")
-        except Exception as e:
-            emit_log(log_queue, "error", f"Bot crash: {e}")
+def _bot_thread_entry(log_queue: queue.Queue) -> None:
+    """Thread entry: create loop, run bot, handle reconnects."""
+    # Each bot thread gets its own policy/loop; no other runner shares this state.
+    if sys.platform == "win32":
+        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 
-        retry_count += 1
-        wait = min(60, 2 ** min(retry_count, 6))
-        emit_log(log_queue, "info", f"Tự động restart sau {wait}s...")
-        time.sleep(wait)
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    _BOT_RUNNER["loop"] = loop
+
+    stop_event = asyncio.Event()
+    _BOT_RUNNER["stop_event"] = stop_event
+
+    async def runner():
+        retry_count = 0
+        while not stop_event.is_set():
+            try:
+                emit_log(log_queue, "info", f"Khởi động Discord bot (lần thử #{retry_count + 1})")
+                await _run_discord_bot(log_queue, stop_event)
+                if stop_event.is_set():
+                    break
+            except SystemExit as e:
+                emit_log(log_queue, "error", f"Bot bị SystemExit: {e}")
+                break
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                emit_log(log_queue, "error", f"Bot crash: {e}")
+
+            retry_count += 1
+            wait = min(60, 2 ** min(retry_count, 6))
+            emit_log(log_queue, "info", f"Tự động restart sau {wait}s...")
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=wait)
+            except asyncio.TimeoutError:
+                pass
+
+    try:
+        loop.run_until_complete(runner())
+    finally:
+        # Drain pending tasks and close loop
+        try:
+            pending = asyncio.all_tasks(loop)
+            for task in pending:
+                task.cancel()
+            if pending:
+                loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+        except Exception:
+            pass
+        loop.close()
+        _BOT_RUNNER["loop"] = None
+        _BOT_RUNNER["started"] = False
+        emit_log(log_queue, "info", "Discord bot thread stopped")
 
 
-thread = None
+def start_bot_runner(log_queue: queue.Queue) -> None:
+    """Start the Discord bot runner thread exactly once."""
+    if _BOT_RUNNER["started"] and _BOT_RUNNER["thread"] and _BOT_RUNNER["thread"].is_alive():
+        return  # Already running
 
+    _BOT_RUNNER["started"] = True
+    thread = threading.Thread(target=_bot_thread_entry, args=(log_queue,), daemon=True)
+    _BOT_RUNNER["thread"] = thread
+    thread.start()
+    emit_log(log_queue, "info", "Discord bot runner thread started")
+
+
+def stop_bot_runner() -> None:
+    """Signal the bot runner to stop and wait for it."""
+    if _BOT_RUNNER["stop_event"] and _BOT_RUNNER["loop"]:
+        try:
+            _BOT_RUNNER["loop"].call_soon_threadsafe(_BOT_RUNNER["stop_event"].set)
+        except Exception:
+            pass
+    thread = _BOT_RUNNER["thread"]
+    if thread and thread.is_alive():
+        thread.join(timeout=10.0)
+    _BOT_RUNNER["started"] = False
+
+
+# =====================================================================
+# Streamlit UI
+# =====================================================================
 
 @st.cache_resource
-def initialize_heavy_stuff():
-    global thread
-    with st.spinner("running your scripts..."):
-        thread = threading.Thread(
-            target=run_bot_forever,
-            args=(st.session_state.log_queue,),
-            daemon=True,
-        )
-        thread.start()
-        print("Heavy initialization running...")
-
-        return {
-            "model": "loaded_successfully",
-            "timestamp": time.time(),
-            "db_status": "connected",
-        }
+def initialize_bot_runner():
+    """Initialize and start the Discord bot runner."""
+    start_bot_runner(st.session_state.log_queue)
+    return {
+        "model": "loaded_successfully",
+        "timestamp": time.time(),
+        "db_status": "connected",
+    }
 
 
 # Main app
-st.title("my style")
-result = initialize_heavy_stuff()
+st.title("MB Bank Transaction Tracker")
+result = initialize_bot_runner()
 
 st.success("The system is ready!")
 st.write("Result:")
@@ -603,7 +743,7 @@ with st.status("Processing...", expanded=True) as status:
     placeholder = st.empty()
     logs = []
     MAX_LOGS = 500  # Cap memory
-    while (thread and thread.is_alive()) or not st.session_state.log_queue.empty():
+    while _BOT_RUNNER["started"] or not st.session_state.log_queue.empty():
         try:
             level, message = st.session_state.log_queue.get_nowait()
             logs.append((level, message))
