@@ -288,12 +288,16 @@ class VoiceAnnouncer:
         self.guild = guild
         self.channel_name = channel_name
         self.enabled = enabled
-        self._queue: "asyncio.Queue[Optional[str]]" = asyncio.Queue()
+        self._queue: "asyncio.Queue[str]" = asyncio.Queue()
         self._worker: Optional[asyncio.Task] = None
         # Startup backlog (restarted bot re-announcing days-old
         # transactions) must not blast through the speaker before anyone
         # has joined; only transactions arriving after this moment speak.
         self._live_only = True
+        self._startup = True
+        self._suppressed = 0
+        self._opener: Optional[asyncio.Task] = None
+        self._go_live_scheduled = False
         # Reuse fixed sounds instead of re-synthesising them per announce:
         # the cash pre-roll is fully deterministic (fixed seed) and spoken
         # sentences repeat constantly ("Đã nhận ... đồng"), so both are
@@ -346,8 +350,13 @@ class VoiceAnnouncer:
         if not self.enabled or self._worker is not None:
             return
         self._worker = asyncio.create_task(self._run())
+        self._startup = False
+        self.schedule_go_live()
 
     async def stop(self) -> None:
+        if self._opener is not None:
+            self._opener.cancel()
+            self._opener = None
         if self._worker is not None:
             self._worker.cancel()
             self._worker = None
@@ -359,24 +368,48 @@ class VoiceAnnouncer:
         """Queue one sentence (never blocks, never raises)."""
         if not self.enabled or not text:
             return
-        if self._live_only:
-            # Dropped until the first "warm" transaction flows through;
-            # the backlog re-announcements right after startup stay mute.
+        if self._startup:
+            # on_ready can rebuild history on every Discord reconnect. Only
+            # that synchronous backlog is mute; later arrivals stay queued.
+            log.info("voice dropped startup backlog: text=%r", text[:80])
             return
+        if self._live_only:
+            self._suppressed += 1
+            log.info("voice queued during warm-up: text=%r", text[:80])
         try:
             self._queue.put_nowait(text)
+            log.info("voice queued: qsize=%s text=%r", self._queue.qsize(), text[:80])
         except Exception:
-            pass
+            log.exception("voice queue failed")
+
+    def schedule_go_live(self, delay: float = 20.0) -> None:
+        """Open the live gate on the Discord loop, including after reconnects."""
+        if not self.enabled or self._go_live_scheduled:
+            return
+        self._go_live_scheduled = True
+
+        async def open_gate() -> None:
+            try:
+                await asyncio.sleep(delay)
+                self.go_live()
+            finally:
+                self._go_live_scheduled = False
+
+        self._opener = asyncio.create_task(open_gate())
 
     def go_live(self) -> None:
         """Enable speaking after the startup backlog has been drained."""
         self._live_only = False
+        log.info("voice live gate opened; queued_during_warmup=%s", self._suppressed)
 
     async def _run(self) -> None:
         while True:
+            while self._live_only:
+                await asyncio.sleep(0.1)
             text = await self._queue.get()
             try:
                 await self._speak(text)
+                log.info("voice finished: qsize=%s text=%r", self._queue.qsize(), text[:80])
             except asyncio.CancelledError:
                 raise
             except Exception as error:
@@ -438,6 +471,7 @@ class VoiceAnnouncer:
         try:
             vc = await self._ensure_connected()
             if vc is None:
+                log.warning("voice playback skipped: no connected voice channel")
                 return
 
             done = asyncio.Event()

@@ -254,6 +254,10 @@ async def on_ready():
                         if not tx.accountNo.isdigit() or tx.accountNo not in ACCOUNTS:
                             tx.accountNo = next((a for a in ACCOUNTS if mask_account(a) == tx.accountNo), tx.accountNo)
                         await post_transaction(basic_for_tx(tx), tx)
+                        text = va.voice_text_for(tx)
+                        if text:
+                            for ann in voice_announcers:
+                                ann.announce(text)
 
                 def basic_for_tx(tx):
                     for g in client.guilds:
@@ -297,12 +301,7 @@ async def on_ready():
                     voice.start()
                     voice_announcers.append(voice)
 
-                    async def _open_voice_after_backlog():
-                        await asyncio.sleep(20)
-                        voice.go_live()
-                        emit_log(log_queue, "info", "Voice TTS đã mở loa (live)")
-
-                    asyncio.create_task(_open_voice_after_backlog())
+                    voice.schedule_go_live()
                     emit_log(log_queue, "info", f"Voice TTS bật, kênh: {voice.channel_name}")
 
                 # Heartbeat loop: reduced to ~60s, reports health
