@@ -241,7 +241,7 @@ class MBBank:
         """
         if self._userinfo is None:
             await self._authenticate()
-        data_out = self._req(
+        data_out = await self._req(
             "https://online.mbbank.com.vn/api/retail_web/common/getServiceToken"
         )
         return ServiceTokenResponseModal.model_validate(data_out, strict=True)
@@ -583,7 +583,7 @@ class MBBank:
         Raises:
             MBBankAPIError: if api response not ok
         """
-        service_token = self.getServiceToken()
+        service_token = await self.getServiceToken()
         headers = headers_default.copy()
         headers["authorization"] = service_token.type + " " + service_token.token
         json_data = {
@@ -951,11 +951,11 @@ class TransferContext:
         Raises:
             MBBankAPIError: if api response not ok
         """
-        bank = self.getBank()
+        bank = await self.getBank()
         self.to_account_name = await self.mbbank.getAccountName(
             accountNo=self.dest_account,
             bankCode=bank.bankCode,
             debitAccount=self.src_account,
         )
-        self.verify_transfer()
+        await self.verify_transfer()
         return self

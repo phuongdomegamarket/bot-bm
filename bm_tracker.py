@@ -1,4 +1,4 @@
-"""Realtime tracking for MB Bank accounts.
+﻿"""Realtime tracking for MB Bank accounts.
 
 The MB native app feels realtime because the bank pushes FCM notifications
 into the APK and the app then reads the bank's own notification inbox.  That
@@ -210,6 +210,8 @@ class MBTracker:
             "balance": None,
             "account": None,
             "interval": poll_interval,
+            "last_activity_mono": time.monotonic(),
+            "wait_until_mono": None,
         }
 
     # ------------------------------------------------------------------ setup
@@ -287,12 +289,52 @@ class MBTracker:
 
     # ------------------------------------------------------------------- seen
 
-    def tx_key(self, tx: Any) -> str:
-        """Stable identity of a transaction, used for dedupe."""
+    def tx_key_candidates(self, tx: Any) -> tuple[str, ...]:
+        """Return the current key plus legacy refNo/docId identities.
+
+        Older state files and Discord thread seeding used refNo:<value>.  Keep
+        those identities as read-only aliases so upgrading does not announce
+        an already delivered transaction again.  New state uses tx_key().
+        """
+        current = self.tx_key(tx)
+        aliases = [current]
         for field in ("refNo", "docId"):
             value = getattr(tx, field, None)
             if value and str(value).strip() not in ("0", "null", "None"):
-                return f"{field}:{str(value).strip()}"
+                aliases.append(f"{field}:{str(value).strip()}")
+        return tuple(dict.fromkeys(aliases))
+
+    def _already_seen(self, tx: Any, candidate_keys: set[str] | None = None) -> bool:
+        return any(
+            key in self._seen or (candidate_keys is not None and key in candidate_keys)
+            for key in self.tx_key_candidates(tx)
+        )
+
+    def tx_key(self, tx: Any) -> str:
+        """Stable identity of a transaction, used for dedupe.
+
+        Identity must distinguish the two legs of an internal transfer, which
+        share the same refNo but have opposite directions and different accounts.
+        The key format is:
+
+        - refNo:<refNo>:<accountNo>:<direction> when refNo is present
+        - docId:<docId>:<accountNo>:<direction> when only docId is present
+        - hash:<md5> fallback when neither refNo nor docId is usable
+
+        Direction is "credit" or "debit" based on which amount is non-zero.
+        """
+        # Determine direction first so we can include it in the key
+        credit = str(getattr(tx, "creditAmount", "") or "").strip()
+        debit = str(getattr(tx, "debitAmount", "") or "").strip()
+        direction = "credit" if credit and credit != "0" else "debit" if debit and debit != "0" else "unknown"
+
+        account = getattr(tx, "accountNo", None) or getattr(tx, "account_no", None) or ""
+
+        for field in ("refNo", "docId"):
+            value = getattr(tx, field, None)
+            if value and str(value).strip() not in ("0", "null", "None"):
+                return f"{field}:{str(value).strip()}:{account}:{direction}"
+
         raw = "|".join(
             str(getattr(tx, field, "") or "")
             for field in (
@@ -335,6 +377,7 @@ class MBTracker:
 
     def mark_seen(self, tx: Any) -> None:
         self._seen[self.tx_key(tx)] = time.time()
+        self.stats["transactions"] += 1
         self._save_seen()
 
     def _load_seen(self) -> None:
@@ -343,7 +386,8 @@ class MBTracker:
         try:
             with open(self.seen_store_path, "r", encoding="utf-8") as handle:
                 payload = json.load(handle)
-        except Exception:
+        except Exception as exc:
+            self._log("error", f"Không đọc được trạng thái giao dịch: {exc}")
             return
         cutoff = time.time() - SEEN_TTL_DAYS * 86400
         raw = payload.get("keys", {}) if isinstance(payload, dict) else {}
@@ -368,8 +412,8 @@ class MBTracker:
             with open(tmp, "w", encoding="utf-8") as handle:
                 json.dump(payload, handle, ensure_ascii=False)
             os.replace(tmp, self.seen_store_path)
-        except Exception:
-            pass
+        except Exception as exc:
+            self._log("error", f"Không lưu được trạng thái giao dịch: {exc}")
 
     # ------------------------------------------------------------------ poll
 
@@ -426,6 +470,18 @@ class MBTracker:
             await asyncio.sleep(MIN_CALL_GAP - gap)
         self._last_call_at = time.monotonic()
 
+    def _activity(self) -> None:
+        """Record real progress so the supervisor sees the tracker is alive."""
+        self.stats["last_activity_mono"] = time.monotonic()
+
+    def _set_wait(self, seconds: float) -> None:
+        """Advertise an intentional wait deadline (monotonic, absolute)."""
+        self.stats["wait_until_mono"] = time.monotonic() + seconds
+
+    def _clear_wait(self) -> None:
+        """Clear the wait deadline now that we are awake again."""
+        self.stats["wait_until_mono"] = None
+
     async def _call(self, fn: Callable[..., Awaitable[Any]], **kwargs) -> Any:
         """Call an SDK coroutine, refreshing the wasm bundle once on HTTP 428.
 
@@ -459,7 +515,9 @@ class MBTracker:
             if wait is None:
                 for storm_wait in (2.0, 5.0, 10.0):
                     self._log("info", f"GW200 thoáng qua, thử lại sau {storm_wait:.0f}s...")
+                    self._set_wait(storm_wait)
                     await asyncio.sleep(storm_wait)
+                    self._clear_wait()
                     await self._throttle()
                     try:
                         return await fn(**kwargs)
@@ -475,7 +533,9 @@ class MBTracker:
                             raise retry_exc
                 raise exc
             self._log("info", f"GW200 kéo dài (streak={self._gw200_streak}), chờ {wait:.0f}s...")
+            self._set_wait(wait)
             await asyncio.sleep(wait)
+            self._clear_wait()
             await self._throttle()
             try:
                 return await fn(**kwargs)
@@ -604,7 +664,7 @@ class MBTracker:
 
     def _enrich(self, tx: Any) -> None:
         """Fill the fields the notification body does not carry from history."""
-        row = self._history_cache.get(tx.refNo) if tx.refNo else None
+        row = self._history_cache.get((tx.refNo, tx.accountNo)) if tx.refNo else None
         if row is None:
             return
         if not tx.bankName:
@@ -626,6 +686,7 @@ class MBTracker:
         """
         if self.mb is None:
             raise RuntimeError("tracker chưa được start()")
+        self._activity()
         started = time.time()
         await self._ensure_fresh_login()
 
@@ -675,6 +736,7 @@ class MBTracker:
         account_no = self._account_no_cache or self.account_no
 
         transactions: list[Any] = []
+        candidate_keys: set[str] = set()
         dirty = False
 
         # ---- primary signal: the bank's notification inbox
@@ -691,7 +753,8 @@ class MBTracker:
         # a zero-amount row means the GD segment did not parse: its refNo
         # stays free so the history safety net can announce the real amounts
         inbox_refs = {
-            e.ref_no for e in events if e.ref_no and abs(e.amount) > 1e-9
+            (e.ref_no, self._account_for(e) or account_no, "credit" if e.amount > 0 else "debit")
+            for e in events if e.ref_no and abs(e.amount) > 1e-9
         }
 
         for event in events:
@@ -714,17 +777,16 @@ class MBTracker:
             tx = event.to_transaction(self._account_for(event) or account_no)
             self._enrich(tx)
             key = self.tx_key(tx)
-            if key in self._seen:
+            if self._already_seen(tx, candidate_keys):
                 continue
             if self._first_poll and not self._within_grace_at(event.occurred_at):
                 # startup: old transactions are recorded, not announced
                 self._seen[key] = time.time()
                 dirty = True
                 continue
-            # Mark as seen right away: the transaction is handed to the
-            # caller once, never announced twice inside the same process.
-            self._seen[key] = time.time()
-            dirty = True
+            # Candidate for this poll: will be marked seen only after successful
+            # Discord delivery (in main.py).  Same-poll dedupe via candidate_keys.
+            candidate_keys.add(key)
             transactions.append(tx)
 
         # ---- safety net: history catches rows the inbox does not know.
@@ -745,32 +807,35 @@ class MBTracker:
                 )
                 history_rows = getattr(history, "transactionHistoryList", None) or []
                 for row in history_rows:
+                    # The history response has no accountNo on its rows; it is
+                    # already scoped by the accountNo request parameter.
+                    if not getattr(row, "accountNo", None):
+                        row.accountNo = watched
                     if row.refNo:
-                        self._history_cache[row.refNo] = row
+                        self._history_cache[(row.refNo, watched)] = row
                 if len(self._history_cache) > 1000:
-                    self._history_cache = {r.refNo: r for r in history_rows if r.refNo}
+                    self._history_cache = {(r.refNo, watched): r for r in history_rows if r.refNo}
                 for row in history_rows:
-                    if row.refNo and row.refNo in inbox_refs:
-                        # the inbox already covers this transaction - and deduping
-                        # by refNo here would swallow the fee leg, which history
-                        # reports as a second row under the same refNo
-                        continue
                     credit = (getattr(row, "creditAmount", "") or "").strip()
                     debit = (getattr(row, "debitAmount", "") or "").strip()
+                    direction = "credit" if credit not in ("", "0") else "debit"
+                    if row.refNo and (row.refNo, watched, direction) in inbox_refs:
+                        # Only suppress the same account and direction already
+                        # covered by the inbox; the other leg/fee still counts.
+                        continue
                     if credit in ("", "0") and debit in ("", "0"):
                         # no amount on either side: not a money movement (would
                         # render as a bogus "+0 VND" thread).  Left unmarked so a
                         # later row with real amounts still gets announced.
                         continue
                     key = self.tx_key(row)
-                    if key in self._seen:
+                    if self._already_seen(row, candidate_keys):
                         continue
                     if self._first_poll and not self._within_grace(row):
                         self._seen[key] = time.time()
                         dirty = True
                         continue
-                    self._seen[key] = time.time()
-                    dirty = True
+                    candidate_keys.add(key)
                     transactions.append(row)
 
         if transactions:
@@ -786,7 +851,7 @@ class MBTracker:
                 # a clean poll means the previous error is history - clear it
                 # so the heartbeat stops displaying stale errors forever.
                 "last_error": None,
-                "transactions": self.stats["transactions"] + len(transactions),
+                "transactions": self.stats["transactions"],
                 "inbox_rows": len(rows),
                 "last_poll_at": _now_iso(),
                 "last_latency_ms": latency_ms,
@@ -834,18 +899,23 @@ class MBTracker:
         self._flog("info", "run_forever bắt đầu")
         while True:
             if self.paused:
-                await asyncio.sleep(1.0)
+                self._set_wait(1.0)
+                try:
+                    await asyncio.sleep(1.0)
+                finally:
+                    self._clear_wait()
                 continue
             try:
                 result = await self.poll()
+                self._activity()
                 backoff = 1.0
                 # A clean poll proves the storm is over (or was never one):
                 # reset the streak so normal 2/5/10 s retries resume next time.
                 self._gw200_streak = 0
                 if result["transactions"]:
                     self._flog(
-                        "success",
-                        f"Đăng {len(result['transactions'])} giao dịch: "
+                        "info",
+                        f"Chuẩn bị đăng {len(result['transactions'])} giao dịch: "
                         + "; ".join(
                             f"{getattr(tx, 'refNo', '?')} "
                             f"{getattr(tx, 'debitAmount', None) or getattr(tx, 'creditAmount', None)}"
@@ -853,6 +923,7 @@ class MBTracker:
                         ),
                     )
                     await on_new(result["transactions"], result)
+                    self._activity()
                 interval = self._current_interval()
                 self.stats["interval"] = interval
                 now_mono = time.monotonic()
@@ -867,12 +938,15 @@ class MBTracker:
                     )
                 # Poll on interval, but a kick (phone nudge) ends the wait
                 # early - the app-like path: push wakes us, we fetch.
+                self._set_wait(interval)
                 try:
                     await asyncio.wait_for(self._kick.wait(), timeout=interval)
                     self._kick.clear()
                     self._flog("info", "Nhận nudge từ điện thoại, poll ngay")
                 except asyncio.TimeoutError:
                     pass
+                finally:
+                    self._clear_wait()
             except asyncio.CancelledError:
                 self._flog("error", "run_forever bị CANCELLED - task đã bị hủy")
                 raise
@@ -882,7 +956,9 @@ class MBTracker:
                 self._flog("error", f"MB API lỗi: {exc}")
                 self._log("error", f"MB API lỗi: {exc}")
                 await self._recover(exc)
+                self._set_wait(backoff)
                 await asyncio.sleep(backoff)
+                self._clear_wait()
                 backoff = min(60.0, backoff * 2)
             except MBRateLimited as exc:
                 # Throttled, not dead: the session is still good, so slow down
@@ -891,7 +967,9 @@ class MBTracker:
                 self.stats["last_error"] = str(exc)
                 self._flog("error", f"MB giới hạn tần suất: {exc}")
                 self._log("error", f"MB giới hạn tần suất: {exc}")
+                self._set_wait(max(backoff, 10.0))
                 await asyncio.sleep(max(backoff, 10.0))
+                self._clear_wait()
                 backoff = min(60.0, backoff * 2)
             except Exception as exc:  # network hiccup, timeout, ...
                 self.stats["errors"] += 1
@@ -901,7 +979,9 @@ class MBTracker:
                     f"Lỗi khi polling: {exc}\n{traceback.format_exc()}",
                 )
                 self._log("error", f"Lỗi khi polling: {exc}")
+                self._set_wait(backoff)
                 await asyncio.sleep(backoff)
+                self._clear_wait()
                 backoff = min(60.0, backoff * 2)
 
     async def _recover(self, exc: MBBankAPIError) -> None:

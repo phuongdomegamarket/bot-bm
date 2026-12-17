@@ -5,8 +5,9 @@ automation app (iOS Shortcuts / Macrodroid) forwards that notification as a
 request to /nudge, which wakes the tracker's poll loop immediately - the
 same fetch-after-push chain the native app uses, minus FCM itself.
 
-Nudge auth: the shared NUDGE_TOKEN (env; random default per process).  The
-URL therefore contains the secret: ``http://<host>:8888/nudge?k=<token>``.
+Nudge auth: send ``Authorization: Bearer <NUDGE_TOKEN>`` or the ``X-Nudge-Token``
+header. The legacy ``k`` query parameter remains accepted for deployed senders;
+prefer headers so tokens are not written to URL/proxy logs.
 """
 
 import os
@@ -45,6 +46,18 @@ def _nudge_token() -> str:
 _TOKEN_CACHE = None
 
 
+def _authenticated() -> bool:
+    """Authenticate without putting the token in the request URL."""
+    expected = _nudge_token()
+    authorization = request.headers.get("Authorization", "")
+    scheme, _, credential = authorization.partition(" ")
+    supplied = credential if scheme.lower() == "bearer" else request.headers.get("X-Nudge-Token", "")
+    if not supplied:
+        # Backwards compatibility for already-configured phone shortcuts.
+        supplied = request.args.get("k", "")
+    return bool(supplied) and secrets.compare_digest(supplied, expected)
+
+
 @app.route("/")
 def main():
     return "Bot ready!"
@@ -52,7 +65,7 @@ def main():
 
 @app.route("/nudge", methods=["POST", "GET"])
 def nudge():
-    if request.args.get("k") != _nudge_token():
+    if not _authenticated():
         abort(403)
     tracker = TRACKER["ref"]
     if tracker is None:
@@ -153,7 +166,7 @@ def parse_push_notification(title: str, body: str) -> dict | None:
 
 @app.route("/push_tx", methods=["POST"])
 def push_tx():
-    if request.args.get("k") != _nudge_token():
+    if not _authenticated():
         abort(403)
     handler = PUSH_TX["handler"]
     if handler is None:
@@ -171,10 +184,12 @@ def push_tx():
     except Exception:
         loop = None
     if loop is not None and loop.is_running():
-        _asyncio.run_coroutine_threadsafe(handler([parsed]), loop)
+        try:
+            _asyncio.run_coroutine_threadsafe(handler([parsed]), loop).result(timeout=15)
+        except Exception:
+            return jsonify(ok=False, error="giao dịch chưa được đăng lên Discord"), 503
     else:
-        # no tracker loop (bot down): still queue nothing - AndroidMacroDroid
-        # retries are not implemented; log it
+        # No tracker loop: the sender must retry instead of losing the event.
         return jsonify(ok=False, error="event loop không chạy"), 503
     return jsonify(ok=True)
 
@@ -184,5 +199,8 @@ def run():
 
 
 def b():
-    server = threading.Thread(target=run)
+    if getattr(b, "_started", False):
+        return
+    b._started = True
+    server = threading.Thread(target=run, daemon=True)
     server.start()
