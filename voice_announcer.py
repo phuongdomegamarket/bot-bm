@@ -420,8 +420,8 @@ class VoiceAnnouncer:
         try:
             self._queue.put_nowait(text)
             _log("info", "voice queued: qsize=%s text=%r", self._queue.qsize(), text[:80])
-        except Exception:
-            log.exception("voice queue failed")
+        except Exception as error:
+            _log("error", "voice queue failed: %s", traceback.format_exc()[-2000:])
 
     def schedule_go_live(self, delay: float = 20.0) -> None:
         """Open the live gate on the Discord loop, including after reconnects."""
@@ -590,5 +590,7 @@ async def create_from_env(guild: Any) -> Optional[VoiceAnnouncer]:
     """Build an announcer when VOICE_CHANNEL is configured, else None."""
     channel_name = (os.environ.get("VOICE_CHANNEL") or "").strip()
     if not channel_name:
+        _log("warning", "voice disabled: VOICE_CHANNEL is empty")
         return None
+    _log("info", "voice configured: channel=%r", channel_name)
     return VoiceAnnouncer(guild, channel_name, enabled=True)
