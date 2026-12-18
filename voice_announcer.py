@@ -316,6 +316,10 @@ class VoiceAnnouncer:
         self._suppressed = 0
         self._opener: Optional[asyncio.Task] = None
         self._go_live_scheduled = False
+        self._stage = "configured"
+        self._last_error = ""
+        self.connect_timeout = 25.0
+        self.playback_timeout = 60.0
         # Reuse fixed sounds instead of re-synthesising them per announce:
         # the cash pre-roll is fully deterministic (fixed seed) and spoken
         # sentences repeat constantly ("Đã nhận ... đồng"), so both are
@@ -368,6 +372,7 @@ class VoiceAnnouncer:
         if self._worker is not None and not self._worker.done():
             return
         self._worker = asyncio.create_task(self._run())
+        self._stage = "worker_started"
         self._worker.add_done_callback(self._worker_done)
         self._startup = False
         self.schedule_go_live()
@@ -391,6 +396,7 @@ class VoiceAnnouncer:
             f"worker={worker_state} | queue={self._queue.qsize()} | live={not self._live_only}"
             f" | connected={connected} | latency={latency}"
             f" | opus={discord.opus.is_loaded()} | suppressed={self._suppressed}"
+            f" | stage={self._stage} | last_error={self._last_error or 'none'}"
         )
 
     async def stop(self) -> None:
@@ -419,6 +425,7 @@ class VoiceAnnouncer:
             _log("info", "voice queued during warm-up: text=%r", text[:80])
         try:
             self._queue.put_nowait(text)
+            self._stage = "queued"
             _log("info", "voice queued: qsize=%s text=%r", self._queue.qsize(), text[:80])
         except Exception as error:
             _log("error", "voice queue failed: %s", traceback.format_exc()[-2000:])
@@ -450,10 +457,14 @@ class VoiceAnnouncer:
             text = await self._queue.get()
             try:
                 await self._speak(text)
+                self._stage = "finished"
+                self._last_error = ""
                 _log("info", "voice finished: qsize=%s text=%r", self._queue.qsize(), text[:80])
             except asyncio.CancelledError:
                 raise
             except Exception as error:
+                self._stage = "failed"
+                self._last_error = f"{type(error).__name__}: {str(error) or 'không có message'}"
                 detail = "".join(traceback.format_exception(type(error), error, error.__traceback__))
                 _log("error", "voice announce failed: %s", detail[-3500:])
 
@@ -476,9 +487,11 @@ class VoiceAnnouncer:
             return vc
         channel = await self._find_channel()
         if channel is None:
-            _log("warning", "voice channel %r not found", self.channel_name)
+            available = ", ".join(repr(item.name) for item in self.guild.voice_channels[:10])
+            _log("warning", "voice channel %r not found; available=%s", self.channel_name, available or "[]")
             return None
-        vc = await channel.connect(self_deaf=True)
+        self._stage = "connecting"
+        vc = await asyncio.wait_for(channel.connect(self_deaf=True), timeout=self.connect_timeout)
         # The UDP socket needs a couple of heartbeats before latency is
         # known; inf latency means audio packets cannot reach Discord
         # (blocked UDP - e.g. Streamlit Cloud) and playback stays silent.
@@ -507,8 +520,9 @@ class VoiceAnnouncer:
         # pre-roll is looked up first - on a hit it can start playing while
         # the sentence is still being synthesised.
         pre = self._cached_path("cash", "preroll", self._build_cash)
-        path = await asyncio.to_thread(
-            lambda: self._cached_path("tts", text, self._build_tts(text))
+        path = await asyncio.wait_for(
+            asyncio.to_thread(lambda: self._cached_path("tts", text, self._build_tts(text))),
+            timeout=45.0,
         )
         try:
             vc = await self._ensure_connected()
@@ -543,7 +557,7 @@ class VoiceAnnouncer:
             try:
                 if pre:
                     _play(discord.FFmpegPCMAudio(pre))
-                    await done.wait()
+                    await asyncio.wait_for(done.wait(), timeout=self.playback_timeout)
                     if play_error:
                         _log("warning", "voice pre-roll error: %s", play_error[0])
                     await asyncio.sleep(0.15)  # small gap before speech
@@ -572,7 +586,8 @@ class VoiceAnnouncer:
                 _log("warning", "voice tts cache failed - nothing to play")
                 return
             _play(discord.FFmpegPCMAudio(path))
-            await done.wait()
+            self._stage = "speaking"
+            await asyncio.wait_for(done.wait(), timeout=self.playback_timeout)
             if play_error:
                 _log("warning", "voice playback error: %s", play_error[0])
             else:
