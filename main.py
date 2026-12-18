@@ -38,6 +38,7 @@ import server
 from bm_lib.modals.transaction_history import Transaction
 from bm_tracker import MBTracker, thread_ref_no
 import voice_announcer as va
+from runtime_startup import queue_transaction_voice, start_discord_services
 from guild import *
 
 # Import runtime primitives (supervisor + Discord log handler + emit_log bridge)
@@ -159,9 +160,12 @@ def format_amount(value) -> str:
 
 @client.event
 async def on_ready():
-    global INFO, RESULT, voice_announcers
-    voice_announcers = []
+    global INFO, RESULT
     va.set_log_sink(make_log_bridge(log_queue))
+    # Keep the same list object across reconnects: callbacks and /test_voice
+    # all use this one source of truth.
+    if not hasattr(client, "voice_announcers"):
+        client.voice_announcers = []
 
     # Initialize Discord log handler on this event loop
     discord_log_handler = DiscordLogHandler(
@@ -255,14 +259,11 @@ async def on_ready():
                         if not tx.accountNo.isdigit() or tx.accountNo not in ACCOUNTS:
                             tx.accountNo = next((a for a in ACCOUNTS if mask_account(a) == tx.accountNo), tx.accountNo)
                         await post_transaction(basic_for_tx(tx), tx)
-                        text = va.voice_text_for(tx)
-                        if not text:
-                            emit_log(log_queue, "warning", f"Push: không tạo được câu voice cho ref={tx.refNo}")
-                        elif not voice_announcers:
-                            emit_log(log_queue, "warning", f"Push: ref={tx.refNo} không có voice worker; kiểm tra VOICE_CHANNEL và log khởi động")
-                        else:
-                            for ann in voice_announcers:
-                                ann.announce(text)
+                        queue_transaction_voice(
+                            tx, client.voice_announcers,
+                            lambda level, message: emit_log(log_queue, level, message),
+                            voice_text_for=va.voice_text_for, source="push",
+                        )
 
                 def basic_for_tx(tx):
                     for g in client.guilds:
@@ -284,39 +285,21 @@ async def on_ready():
                 )
                 mcs_listener.start()
 
-                await seed_seen_from_threads(guild)
-
-                # Create and start the supervisor that owns the real tracker.run_forever
                 async def on_new(transactions, result):
                     await handle_new_transactions(transactions, result)
 
-                # Start voice before the supervisor so a startup failure can
-                # never leave push transactions with an empty worker list.
-                voice = await va.create_from_env(guild)
-                if voice is None:
-                    emit_log(log_queue, "warning", "Voice TTS TẮT: thiếu cấu hình VOICE_CHANNEL")
-                else:
-                    voice.start()
-                    voice_announcers.append(voice)
-                    voice.schedule_go_live()
-                    emit_log(log_queue, "info", f"Voice TTS bật, kênh: {voice.channel_name} | {voice.status()}")
-
-                supervisor = TrackerSupervisor(
-                    tracker=tracker,
-                    on_new=on_new,
-                    log=make_log_bridge(log_queue, discord_log_handler),
-                    stuck_timeout=180.0,   # 3 minutes without progress = stuck
-                    check_interval=10.0,   # check every 10s
-                    restart_delay=5.0,     # wait 5s before restart
+                await start_discord_services(
+                    client, tracker, guild,
+                    handle_new_transactions=on_new,
+                    voice_module=va,
+                    log_queue=log_queue,
+                    seed_threads=seed_seen_from_threads,
                 )
-                client._supervisor = supervisor
-                supervisor.start()
-                emit_log(log_queue, "info", "Tracker supervisor đã được lên lịch")
 
-                # Heartbeat loop: reduced to ~60s, reports health
+                # Health heartbeat for the Streamlit panel; not an extra poll.
                 if not getTransMb.is_running():
                     getTransMb.start(guild)
-                emit_log(log_queue, "info", "Đã bắt đầu theo dõi giao dịch realtime")
+
 
 
 async def seed_seen_from_threads(guild):
@@ -363,14 +346,11 @@ async def handle_new_transactions(transactions, result):
         except Exception as error:
             emit_log(log_queue, "error", f"Lỗi tạo thread: {error}")
             continue
-        text = va.voice_text_for(transaction)
-        if not text:
-            emit_log(log_queue, "warning", f"Không tạo được câu voice cho ref={transaction.refNo}")
-        elif not voice_announcers:
-            emit_log(log_queue, "warning", f"Giao dịch ref={transaction.refNo} không có voice worker")
-        else:
-            for ann in voice_announcers:
-                ann.announce(text)
+        queue_transaction_voice(
+            transaction, client.voice_announcers,
+            lambda level, message: emit_log(log_queue, level, message),
+            voice_text_for=va.voice_text_for,
+        )
 
 
 async def post_transaction(basic, transaction):
@@ -527,12 +507,12 @@ async def test_voice(interaction: discord.Interaction):
     if not slash_command_allowed(interaction):
         await interaction.response.send_message("Bạn không có quyền thao tác bot", ephemeral=True)
         return
-    if not voice_announcers:
+    if not client.voice_announcers:
         await interaction.response.send_message(
             "Voice worker chưa chạy: kiểm tra VOICE_CHANNEL và log khởi động.", ephemeral=True,
         )
         return
-    ann = voice_announcers[0]
+    ann = client.voice_announcers[0]
     ann.go_live()
     ann.announce("Kiểm tra âm thanh giao dịch")
     await interaction.response.send_message(
@@ -546,9 +526,9 @@ async def stop_voice(interaction: discord.Interaction):
     if not slash_command_allowed(interaction):
         await interaction.response.send_message("Bạn không có quyền thao tác bot", ephemeral=True)
         return
-    for ann in voice_announcers:
+    for ann in client.voice_announcers:
         await ann.stop()
-    voice_announcers.clear()
+    client.voice_announcers.clear()
     await interaction.response.send_message("Voice TTS stopped")
 
 
