@@ -256,7 +256,11 @@ async def on_ready():
                             tx.accountNo = next((a for a in ACCOUNTS if mask_account(a) == tx.accountNo), tx.accountNo)
                         await post_transaction(basic_for_tx(tx), tx)
                         text = va.voice_text_for(tx)
-                        if text:
+                        if not text:
+                            emit_log(log_queue, "warning", f"Push: không tạo được câu voice cho ref={tx.refNo}")
+                        elif not voice_announcers:
+                            emit_log(log_queue, "warning", f"Push: ref={tx.refNo} không có voice worker; kiểm tra VOICE_CHANNEL và log khởi động")
+                        else:
                             for ann in voice_announcers:
                                 ann.announce(text)
 
