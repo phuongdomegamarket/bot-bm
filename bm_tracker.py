@@ -96,6 +96,18 @@ _CARD_TOKEN_RE = re.compile(r"(\d+(?:\.\d+)?)-([A-Z]{3})\b")
 Logger = Callable[[str, str], None]
 
 
+def format_exception(exc: BaseException) -> str:
+    """Keep an exception type and a bounded traceback in cloud-visible logs.
+
+    ``str(exc)`` is empty for several asyncio/network exceptions (including
+    ``TimeoutError``), so the old ``f"Lỗi khi polling: {exc}"`` explained
+    nothing in Streamlit.  The type and stack identify the failing request;
+    the bounded tail keeps Discord's message limit and the log queue usable.
+    """
+    detail = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    return f"{type(exc).__name__}: {str(exc) or 'không có message'}\n{detail[-4000:]}"
+
+
 def _now_iso() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
@@ -973,12 +985,10 @@ class MBTracker:
                 backoff = min(60.0, backoff * 2)
             except Exception as exc:  # network hiccup, timeout, ...
                 self.stats["errors"] += 1
-                self.stats["last_error"] = str(exc)
-                self._flog(
-                    "error",
-                    f"Lỗi khi polling: {exc}\n{traceback.format_exc()}",
-                )
-                self._log("error", f"Lỗi khi polling: {exc}")
+                error = format_exception(exc)
+                self.stats["last_error"] = error
+                self._flog("error", f"Lỗi khi polling: {error}")
+                self._log("error", f"Lỗi khi polling: {error}")
                 self._set_wait(backoff)
                 await asyncio.sleep(backoff)
                 self._clear_wait()
