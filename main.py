@@ -161,6 +161,7 @@ def format_amount(value) -> str:
 async def on_ready():
     global INFO, RESULT, voice_announcers
     voice_announcers = []
+    va.set_log_sink(make_log_bridge(log_queue))
 
     # Initialize Discord log handler on this event loop
     discord_log_handler = DiscordLogHandler(
@@ -297,12 +298,13 @@ async def on_ready():
                 await supervisor.start()
 
                 voice = await va.create_from_env(guild)
-                if voice is not None:
+                if voice is None:
+                    emit_log(log_queue, "warning", "Voice TTS TẮT: thiếu cấu hình VOICE_CHANNEL")
+                else:
                     voice.start()
                     voice_announcers.append(voice)
-
                     voice.schedule_go_live()
-                    emit_log(log_queue, "info", f"Voice TTS bật, kênh: {voice.channel_name}")
+                    emit_log(log_queue, "info", f"Voice TTS bật, kênh: {voice.channel_name} | {voice.status()}")
 
                 # Heartbeat loop: reduced to ~60s, reports health
                 if not getTransMb.is_running():
@@ -355,7 +357,11 @@ async def handle_new_transactions(transactions, result):
             emit_log(log_queue, "error", f"Lỗi tạo thread: {error}")
             continue
         text = va.voice_text_for(transaction)
-        if text:
+        if not text:
+            emit_log(log_queue, "warning", f"Không tạo được câu voice cho ref={transaction.refNo}")
+        elif not voice_announcers:
+            emit_log(log_queue, "warning", f"Giao dịch ref={transaction.refNo} không có voice worker")
+        else:
             for ann in voice_announcers:
                 ann.announce(text)
 
@@ -506,6 +512,26 @@ async def resume_watching_transactions(interaction: discord.Interaction):
         if supervisor is not None:
             supervisor.wake()
         await interaction.response.send_message(f"{client.user.name} was not paused; kick sent anyway")
+
+
+@client.tree.command()
+async def test_voice(interaction: discord.Interaction):
+    """Test the real TTS -> FFmpeg -> Discord voice chain without an MB call."""
+    if not slash_command_allowed(interaction):
+        await interaction.response.send_message("Bạn không có quyền thao tác bot", ephemeral=True)
+        return
+    if not voice_announcers:
+        await interaction.response.send_message(
+            "Voice worker chưa chạy: kiểm tra VOICE_CHANNEL và log khởi động.", ephemeral=True,
+        )
+        return
+    ann = voice_announcers[0]
+    ann.go_live()
+    ann.announce("Kiểm tra âm thanh giao dịch")
+    await interaction.response.send_message(
+        f"Đã xếp hàng kiểm tra voice | {ann.status()}. Theo dõi voice queued/finished trong log.",
+        ephemeral=True,
+    )
 
 
 @client.tree.command()

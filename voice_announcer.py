@@ -31,9 +31,27 @@ import hashlib
 import logging
 import os
 import tempfile
-from typing import Any, Optional
+import traceback
+from typing import Any, Callable, Optional
 
 log = logging.getLogger(__name__)
+_log_sink: Optional[Callable[[str, str], None]] = None
+
+
+def set_log_sink(sink: Optional[Callable[[str, str], None]]) -> None:
+    """Route voice checkpoints through the same Cloud/Discord log bridge."""
+    global _log_sink
+    _log_sink = sink
+
+
+def _log(level: str, message: str, *args: Any) -> None:
+    rendered = message % args if args else message
+    getattr(log, level)(rendered)
+    if _log_sink is not None:
+        try:
+            _log_sink(level, rendered)
+        except Exception:
+            pass
 
 # File extension per cached sound kind (see VoiceAnnouncer._cached_path).
 SOUND_EXT = {"cash": ".wav", "tts": ".mp3"}
@@ -347,11 +365,33 @@ class VoiceAnnouncer:
     # ---- queue ------------------------------------------------------------
 
     def start(self) -> None:
-        if not self.enabled or self._worker is not None:
+        if self._worker is not None and not self._worker.done():
             return
         self._worker = asyncio.create_task(self._run())
+        self._worker.add_done_callback(self._worker_done)
         self._startup = False
         self.schedule_go_live()
+        _log("info", "voice worker started: channel=%s", self.channel_name)
+
+    def _worker_done(self, task: asyncio.Task) -> None:
+        if task.cancelled():
+            return
+        error = task.exception()
+        if error is not None:
+            detail = "".join(traceback.format_exception(type(error), error, error.__traceback__))
+            _log("error", "voice worker died: %s", detail[-3500:])
+
+    def status(self) -> str:
+        worker = self._worker
+        worker_state = "running" if worker is not None and not worker.done() else "stopped"
+        vc = self.guild.voice_client
+        connected = bool(vc and vc.is_connected())
+        latency = getattr(vc, "average_latency", None) if vc else None
+        return (
+            f"worker={worker_state} | queue={self._queue.qsize()} | live={not self._live_only}"
+            f" | connected={connected} | latency={latency}"
+            f" | opus={discord.opus.is_loaded()} | suppressed={self._suppressed}"
+        )
 
     async def stop(self) -> None:
         if self._opener is not None:
@@ -367,18 +407,19 @@ class VoiceAnnouncer:
     def announce(self, text: str) -> None:
         """Queue one sentence (never blocks, never raises)."""
         if not self.enabled or not text:
+            _log("warning", "voice skipped: enabled=%s empty_text=%s", self.enabled, not text)
             return
         if self._startup:
             # on_ready can rebuild history on every Discord reconnect. Only
             # that synchronous backlog is mute; later arrivals stay queued.
-            log.info("voice dropped startup backlog: text=%r", text[:80])
+            _log("info", "voice dropped startup backlog: text=%r", text[:80])
             return
         if self._live_only:
             self._suppressed += 1
-            log.info("voice queued during warm-up: text=%r", text[:80])
+            _log("info", "voice queued during warm-up: text=%r", text[:80])
         try:
             self._queue.put_nowait(text)
-            log.info("voice queued: qsize=%s text=%r", self._queue.qsize(), text[:80])
+            _log("info", "voice queued: qsize=%s text=%r", self._queue.qsize(), text[:80])
         except Exception:
             log.exception("voice queue failed")
 
@@ -400,7 +441,7 @@ class VoiceAnnouncer:
     def go_live(self) -> None:
         """Enable speaking after the startup backlog has been drained."""
         self._live_only = False
-        log.info("voice live gate opened; queued_during_warmup=%s", self._suppressed)
+        _log("info", "voice live gate opened; queued_during_warmup=%s", self._suppressed)
 
     async def _run(self) -> None:
         while True:
@@ -409,11 +450,12 @@ class VoiceAnnouncer:
             text = await self._queue.get()
             try:
                 await self._speak(text)
-                log.info("voice finished: qsize=%s text=%r", self._queue.qsize(), text[:80])
+                _log("info", "voice finished: qsize=%s text=%r", self._queue.qsize(), text[:80])
             except asyncio.CancelledError:
                 raise
             except Exception as error:
-                log.warning("voice announce failed: %s", error)
+                detail = "".join(traceback.format_exception(type(error), error, error.__traceback__))
+                _log("error", "voice announce failed: %s", detail[-3500:])
 
     async def _find_channel(self) -> Optional[Any]:
         # Discord channel names can carry odd whitespace (the guild's voice
@@ -434,7 +476,7 @@ class VoiceAnnouncer:
             return vc
         channel = await self._find_channel()
         if channel is None:
-            log.warning("voice channel %r not found", self.channel_name)
+            _log("warning", "voice channel %r not found", self.channel_name)
             return None
         vc = await channel.connect(self_deaf=True)
         # The UDP socket needs a couple of heartbeats before latency is
@@ -450,7 +492,7 @@ class VoiceAnnouncer:
                 latency = value
                 break
             await asyncio.sleep(0.5)
-        log.info(
+        _log("info",
             "voice connected: channel=%s latency=%s (%s)",
             channel.name,
             latency,
@@ -471,7 +513,7 @@ class VoiceAnnouncer:
         try:
             vc = await self._ensure_connected()
             if vc is None:
-                log.warning("voice playback skipped: no connected voice channel")
+                _log("warning", "voice playback skipped: no connected voice channel")
                 return
 
             done = asyncio.Event()
@@ -503,10 +545,10 @@ class VoiceAnnouncer:
                     _play(discord.FFmpegPCMAudio(pre))
                     await done.wait()
                     if play_error:
-                        log.warning("voice pre-roll error: %s", play_error[0])
+                        _log("warning", "voice pre-roll error: %s", play_error[0])
                     await asyncio.sleep(0.15)  # small gap before speech
             except Exception as error:
-                log.warning("voice pre-roll failed: %s", error)
+                _log("warning", "voice pre-roll failed: %s", error)
 
             # PCM path: ffmpeg only decodes to s16le, discord.py encodes Opus
             # itself through its own libopus binding. The previous
@@ -517,24 +559,24 @@ class VoiceAnnouncer:
             # been receiver-side, so log exactly who the bot sees.
             members = [member.display_name for member in vc.channel.members
                        if not member.bot]
-            log.info(
+            _log("info",
                 "voice channel %r humans=%s opus_loaded=%s",
                 vc.channel.name, members or "[]", discord.opus.is_loaded(),
             )
             if not members:
-                log.warning(
+                _log("warning",
                     "voice channel %r has NO human listeners - nobody will hear the announcement",
                     vc.channel.name,
                 )
             if not path:
-                log.warning("voice tts cache failed - nothing to play")
+                _log("warning", "voice tts cache failed - nothing to play")
                 return
             _play(discord.FFmpegPCMAudio(path))
             await done.wait()
             if play_error:
-                log.warning("voice playback error: %s", play_error[0])
+                _log("warning", "voice playback error: %s", play_error[0])
             else:
-                log.info("voice played x%s: latency=%s", text[:40], getattr(vc, "average_latency", "?"))
+                _log("info", "voice played x%s: latency=%s", text[:40], getattr(vc, "average_latency", "?"))
         finally:
             # Cached files are shared across announces and process restarts;
             # deleting them would defeat the cache.  Nothing to clean up.
