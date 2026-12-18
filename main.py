@@ -290,6 +290,17 @@ async def on_ready():
                 async def on_new(transactions, result):
                     await handle_new_transactions(transactions, result)
 
+                # Start voice before the supervisor so a startup failure can
+                # never leave push transactions with an empty worker list.
+                voice = await va.create_from_env(guild)
+                if voice is None:
+                    emit_log(log_queue, "warning", "Voice TTS TẮT: thiếu cấu hình VOICE_CHANNEL")
+                else:
+                    voice.start()
+                    voice_announcers.append(voice)
+                    voice.schedule_go_live()
+                    emit_log(log_queue, "info", f"Voice TTS bật, kênh: {voice.channel_name} | {voice.status()}")
+
                 supervisor = TrackerSupervisor(
                     tracker=tracker,
                     on_new=on_new,
@@ -299,16 +310,8 @@ async def on_ready():
                     restart_delay=5.0,     # wait 5s before restart
                 )
                 client._supervisor = supervisor
-                await supervisor.start()
-
-                voice = await va.create_from_env(guild)
-                if voice is None:
-                    emit_log(log_queue, "warning", "Voice TTS TẮT: thiếu cấu hình VOICE_CHANNEL")
-                else:
-                    voice.start()
-                    voice_announcers.append(voice)
-                    voice.schedule_go_live()
-                    emit_log(log_queue, "info", f"Voice TTS bật, kênh: {voice.channel_name} | {voice.status()}")
+                supervisor.start()
+                emit_log(log_queue, "info", "Tracker supervisor đã được lên lịch")
 
                 # Heartbeat loop: reduced to ~60s, reports health
                 if not getTransMb.is_running():
