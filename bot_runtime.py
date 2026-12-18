@@ -267,6 +267,8 @@ class TrackerSupervisor:
         self._wake = asyncio.Event()
         self.restarts = 0
         self.last_restart_reason: str | None = None
+        self.last_event_at: float | None = None
+        self.last_health_at: float | None = None
 
     @property
     def child_task(self) -> asyncio.Task | None:
@@ -307,7 +309,24 @@ class TrackerSupervisor:
             pass
         self._wake.clear()
 
+    def _health_line(self, now: float) -> str:
+        child = self._child_task
+        child_state = "running" if child is not None and not child.done() else "stopped"
+        stats = getattr(self.tracker, "stats", {})
+        activity = float(stats.get("last_activity_mono") or 0.0)
+        wait_until = float(stats.get("wait_until_mono") or 0.0)
+        waiting = f" | chờ chủ động đến {max(0.0, wait_until - now):.0f}s" if wait_until > now else ""
+        error = str(stats.get("last_error") or "none").splitlines()[0]
+        return (
+            f"Heartbeat tracker: child={child_state} | paused={self.tracker.paused}"
+            f" | polls={stats.get('polls', 0)} | tx={stats.get('transactions', 0)}"
+            f" | errors={stats.get('errors', 0)} | restarts={self.restarts}"
+            f" | hoạt động {max(0.0, now - activity):.0f}s trước{waiting}"
+            f" | last_error={error}"
+        )
+
     async def _run(self) -> None:
+        self.log("info", "Tracker supervisor đã bắt đầu")
         while not self._stopping:
             if self.tracker.paused:
                 try:
@@ -330,11 +349,16 @@ class TrackerSupervisor:
                     if self.tracker.paused:
                         was_paused = True
                         continue
+                    now = time.monotonic()
+                    if self.last_health_at is None or now - self.last_health_at >= 60.0:
+                        self.last_health_at = now
+                        self.log("info", self._health_line(now))
                     if was_paused:
-                        started = time.monotonic()
+                        started = now
                         was_paused = False
-                    if self._is_stuck(time.monotonic(), started):
+                    if self._is_stuck(now, started):
                         reason = f"không có tiến triển poll quá {self.stuck_timeout:.0f}s"
+                        self.log("error", f"Tracker nghi treo: {reason}; hủy task để khôi phục")
                         child.cancel()
                 await child
                 if reason is None:
@@ -363,6 +387,7 @@ class TrackerSupervisor:
                 return
             self.restarts += 1
             self.last_restart_reason = reason
+            self.last_event_at = time.monotonic()
             self.log("warning", f"Watchdog khôi phục tracker ({reason}); restart #{self.restarts}")
             await self._restart_wait()
 
