@@ -626,19 +626,19 @@ class MBTracker:
                     f"{gap / 60:.0f} phút giữa các lần)",
                 )
                 return
-            # CRITICAL: don't attempt proactive re-login during GW200 storm cooldown.
-            # GW200 "Session invalid" on data calls means the session is dead,
-            # but hammering login during account-level throttle (GW200 storm)
-            # only worsens the flag. Wait for _storm_wait to expire first.
-            if self._gw200_streak >= STORM_STREAK_THRESHOLD and self._storm_wait > 0:
-                if now_mono - getattr(self, "_last_storm_backoff", 0.0) < self._storm_wait:
-                    self._flog(
-                        "debug",
-                        f"Bỏ qua re-login: đang trong storm cooldown ({self._storm_wait:.0f}s còn lại)"
-                    )
-                    return
-                # storm wait expired, allow one login attempt and reset storm state
-                self._storm_wait = 0.0
+            # During a GW200 storm the account flag is set and extra logins
+            # only deepen it; _call's long waits and _recover's backoff own
+            # the retry/re-auth path.  Skip the proactive refresh until the
+            # streak clears (reset on any success or non-GW200 outcome).
+            # (_storm_wait is a method here, not a stored value - never
+            # compare or assign it.)
+            if self._gw200_streak >= STORM_STREAK_THRESHOLD:
+                self._flog(
+                    "warning",
+                    f"Bỏ qua đăng nhập lại định kỳ: GW200 storm đang chạy "
+                    f"(streak={self._gw200_streak}), để _recover xử lý",
+                )
+                return
             self._last_relogin_at = now_mono
             self._log("info", "Phiên MB sắp hết hạn (TTL 30 phút), đăng nhập lại...")
             await mb.login()
