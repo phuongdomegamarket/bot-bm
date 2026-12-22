@@ -78,8 +78,9 @@ DEVICE_STORE_NAME = ".mb_device_id"
 # The bank answers HTTP 429 when two calls land too close together
 # (observed at ~1.3 s spacing).  Keep a floor between every request.
 MIN_CALL_GAP = 1.8
-# The bank expires a session after exactly thirty minutes.
-SESSION_TTL_SECONDS = 25 * 60
+# The bank hard-expires a session after thirty minutes; refresh at 20 min
+# so the proactive re-login lands well clear of the TTL edge.
+SESSION_TTL_SECONDS = 20 * 60
 # A card purchase shows up twice in the inbox: once as the card notice and
 # once as the balance change it caused.  They land within seconds of each
 # other, so a card row this close to a balance row is the same transaction.
@@ -251,6 +252,26 @@ class MBTracker:
         self._load_seen()
         # explicit credential check: fails loudly instead of inside the loop
         await self._call(self.mb.getBalance)
+        # Warm the history cache once so the first announcements already carry
+        # the details only history provides; best-effort - the first poll's
+        # safety net re-fetches anyway.
+        if self.accounts:
+            try:
+                now = datetime.now()
+                for watched in self.accounts:
+                    history = await self._call(
+                        self.mb.getTransactionAccountHistory,
+                        accountNo=watched,
+                        from_date=now - timedelta(days=HISTORY_WINDOW_DAYS),
+                        to_date=now,
+                    )
+                    for row in getattr(history, "transactionHistoryList", None) or []:
+                        if not getattr(row, "accountNo", None):
+                            row.accountNo = watched
+                        if row.refNo:
+                            self._history_cache[(row.refNo, watched)] = row
+            except Exception as exc:
+                self._log("warning", f"History sweep lúc khởi động lỗi (bỏ qua): {exc}")
         self._flog(
             "success",
             "Đăng nhập MB thành công, bắt đầu theo dõi realtime "
