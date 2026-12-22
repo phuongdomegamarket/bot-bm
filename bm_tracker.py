@@ -53,6 +53,8 @@ import traceback
 from datetime import datetime, timedelta
 from typing import Any, Awaitable, Callable, Iterable, Optional
 
+import aiohttp
+
 from bm_lib.errors import CryptoVerifyError, MBBankAPIError
 from mb_client import MBClient, MBProtocolError, MBRateLimited
 from mb_notifications import (
@@ -90,6 +92,11 @@ CARD_SIBLING_SECONDS = 120
 # with zero successes - past this point only waiting helps (login storms
 # deepen the flag, see memory/mbbank-account-level-throttle).
 STORM_STREAK_THRESHOLD = 10
+# Consecutive network-level failures (timeout, connection error, OSError)
+# before rebuilding the whole client (fresh cookie jar = fresh LB affinity).
+# force_close=True in bm_lib/http.py drops TCP but KEEPS the cookie jar,
+# so a dead LB backend node keeps getting hit. Only a fresh jar escapes.
+NET_ERROR_RECONNECT_STREAK = 3
 # The balance row of a foreign currency card spend carries the original card
 # amount in its description: "RetailVisa-603156-4.43-USD-63086216...".
 _CARD_TOKEN_RE = re.compile(r"(\d+(?:\.\d+)?)-([A-Z]{3})\b")
@@ -200,6 +207,12 @@ class MBTracker:
         self._last_call_at: float = 0.0
         # consecutive transient-GW200 failures (reset on any non-GW200 outcome)
         self._gw200_streak: int = 0
+        # consecutive network-level failures (timeout, connection error, OSError)
+        # before rebuilding the whole client (fresh cookie jar = fresh LB affinity)
+        self._net_error_streak: int = 0
+        # a failed rebuild leaves mb=None; retry on a stretching pace
+        self._rebuild_failed: bool = False
+        self._rebuild_fail_streak: int = 0
         self.paused = False
         self._first_poll = True
         # Push-style kick: a phone-side nudge (the bank's FCM nudge recreated
@@ -215,6 +228,7 @@ class MBTracker:
         self.stats: dict[str, Any] = {
             "polls": 0,
             "errors": 0,
+            "rebuilds": 0,
             "transactions": 0,
             "inbox_rows": 0,
             "last_poll_at": None,
@@ -933,6 +947,36 @@ class MBTracker:
         else:
             self._kick.set()
 
+    async def _rebuild_client(self, cause: BaseException) -> bool:
+        """Tear the whole MB client down and build a new one.
+
+        Repeated transport-level failures (the bank accepts the connection
+        but never answers) mean the session is pinned - through its LB
+        affinity cookie jar - to one dead backend node.  force_close=True
+        drops the TCP connection but keeps the cookies, so only a brand-new
+        client (fresh jar, fresh login) lets the load balancer reroute us.
+        Bounded by NET_ERROR_RECONNECT_STREAK consecutive failures, so this
+        cannot turn one hiccup into a login storm.
+        """
+        try:
+            await self.close()
+        except Exception:
+            pass  # the old session is already broken; nothing to salvage
+        self.mb = None
+        try:
+            await self.start()
+        except Exception as exc:
+            self._flog(
+                "error", f"Xây lại client MB thất bại: {format_exception(exc)}"
+            )
+            return False
+        self._flog(
+            "info",
+            "Đã xây lại client MB (cookie jar mới) sau "
+            f"{self._net_error_streak} lỗi mạng liên tiếp",
+        )
+        return True
+
     # ------------------------------------------------------------------ loop
 
     async def run_forever(
@@ -958,6 +1002,7 @@ class MBTracker:
                 # A clean poll proves the storm is over (or was never one):
                 # reset the streak so normal 2/5/10 s retries resume next time.
                 self._gw200_streak = 0
+                self._net_error_streak = 0
                 if result["transactions"]:
                     self._flog(
                         "info",
@@ -1023,6 +1068,58 @@ class MBTracker:
                 self.stats["last_error"] = error
                 self._flog("error", f"Lỗi khi polling: {error}")
                 self._log("error", f"Lỗi khi polling: {error}")
+                if self._rebuild_failed:
+                    # A rebuild left us without a working client: retry it on
+                    # a stretched pace instead of hammering the login endpoint.
+                    self._rebuild_fail_streak += 1
+                    wait = min(300.0, 5.0 * (2 ** min(self._rebuild_fail_streak - 1, 6)))
+                    self._flog("info", f"Thử xây lại client MB sau {wait:.0f}s ...")
+                    self._set_wait(wait)
+                    await asyncio.sleep(wait)
+                    self._clear_wait()
+                    try:
+                        await self.close()
+                        self.mb = None
+                        await self.start()
+                    except Exception as exc2:
+                        self._flog(
+                            "error",
+                            f"Xây lại client MB vẫn thất bại: {format_exception(exc2)}",
+                        )
+                    else:
+                        self._rebuild_failed = False
+                        self._rebuild_fail_streak = 0
+                        self._net_error_streak = 0
+                        backoff = 1.0
+                else:
+                    # Only transport-level failures (the bank accepts the
+                    # connection but never answers, or the connection dies)
+                    # count toward the rebuild streak - they are the signature
+                    # of a session pinned to one dead backend node.
+                    if isinstance(
+                        exc,
+                        (
+                            TimeoutError,
+                            asyncio.TimeoutError,
+                            aiohttp.ClientError,
+                            OSError,
+                        ),
+                    ):
+                        self._net_error_streak += 1
+                    else:
+                        self._net_error_streak = 0
+                    if (
+                        self._net_error_streak >= NET_ERROR_RECONNECT_STREAK
+                        and self.mb is not None
+                    ):
+                        self.stats["rebuilds"] += 1
+                        if await self._rebuild_client(exc):
+                            self._rebuild_failed = False
+                            self._rebuild_fail_streak = 0
+                            self._net_error_streak = 0
+                            backoff = 1.0
+                        else:
+                            self._rebuild_failed = True
                 self._set_wait(backoff)
                 await asyncio.sleep(backoff)
                 self._clear_wait()
