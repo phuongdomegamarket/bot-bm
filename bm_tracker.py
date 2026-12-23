@@ -69,7 +69,10 @@ DEFAULT_IDLE_INTERVAL = 6.0
 DEFAULT_HISTORY_INTERVAL = 60.0
 DEFAULT_BALANCE_INTERVAL = 20.0
 DEFAULT_IDLE_AFTER = 300.0
-DEFAULT_TIMEOUT = 25
+# aiohttp total timeout per bank call.  Worst observed data-call latency is
+# ~4 s, so 12 s keeps >=3x headroom; the old 25 s only made every stall on a
+# dead LB node cost half a minute before the rebuild path could react.
+DEFAULT_TIMEOUT = 12
 HISTORY_WINDOW_DAYS = 2
 # The inbox window is right open and only day granular, so a timestamp
 # cursor is impossible: every poll asks for whole days and dedupes locally.
@@ -1067,7 +1070,27 @@ class MBTracker:
                 error = format_exception(exc)
                 self.stats["last_error"] = error
                 self._flog("error", f"Lỗi khi polling: {error}")
-                self._log("error", f"Lỗi khi polling: {error}")
+                net_failure = isinstance(
+                    exc,
+                    (
+                        TimeoutError,
+                        asyncio.TimeoutError,
+                        aiohttp.ClientError,
+                        OSError,
+                    ),
+                )
+                if net_failure:
+                    # One readable console line; the full traceback above
+                    # stays in the file log only.
+                    self._log(
+                        "error",
+                        f"Lỗi mạng tạm thời ({type(exc).__name__}), lần "
+                        f"{min(self._net_error_streak + 1, NET_ERROR_RECONNECT_STREAK)}"
+                        f"/{NET_ERROR_RECONNECT_STREAK} - client sẽ được xây "
+                        "lại nếu lỗi tiếp diễn",
+                    )
+                else:
+                    self._log("error", f"Lỗi khi polling: {error}")
                 if self._rebuild_failed:
                     # A rebuild left us without a working client: retry it on
                     # a stretched pace instead of hammering the login endpoint.
@@ -1096,15 +1119,7 @@ class MBTracker:
                     # connection but never answers, or the connection dies)
                     # count toward the rebuild streak - they are the signature
                     # of a session pinned to one dead backend node.
-                    if isinstance(
-                        exc,
-                        (
-                            TimeoutError,
-                            asyncio.TimeoutError,
-                            aiohttp.ClientError,
-                            OSError,
-                        ),
-                    ):
+                    if net_failure:
                         self._net_error_streak += 1
                     else:
                         self._net_error_streak = 0
