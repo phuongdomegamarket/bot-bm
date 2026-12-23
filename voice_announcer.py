@@ -485,13 +485,41 @@ class VoiceAnnouncer:
         vc = self.guild.voice_client
         if vc and vc.is_connected():
             return vc
+        # Stale voice_client object (socket dead but Discord state not cleaned up):
+        # force-disconnect it so channel.connect() doesn't raise "Already connected".
+        if vc is not None:
+            _log("warning", "voice stale client detected (is_connected=%s) -> force disconnect", getattr(vc, "is_connected", lambda: "?")())
+            try:
+                await vc.disconnect(force=True)
+            except Exception as e:
+                _log("warning", "voice force disconnect failed: %s", e)
+            # disconnect() can die halfway through its own teardown and still
+            # leave the dead client registered - the very thing that made
+            # connect() raise.  Drop the state entry ourselves for a clean slate.
+            state = getattr(self.guild, "_state", None)
+            remove = getattr(state, "remove_voice_client", None)
+            if remove is not None:
+                try:
+                    remove(self.guild.id)
+                except Exception:
+                    pass
         channel = await self._find_channel()
         if channel is None:
             available = ", ".join(repr(item.name) for item in self.guild.voice_channels[:10])
             _log("warning", "voice channel %r not found; available=%s", self.channel_name, available or "[]")
             return None
         self._stage = "connecting"
-        vc = await asyncio.wait_for(channel.connect(self_deaf=True), timeout=self.connect_timeout)
+        try:
+            vc = await asyncio.wait_for(channel.connect(self_deaf=True), timeout=self.connect_timeout)
+        except discord.ClientException as e:
+            if "Already connected" in str(e):
+                # Race: another task connected between our check and connect().
+                # Grab the newly connected client instead of failing.
+                _log("info", "voice race: another task connected first, reusing")
+                vc = self.guild.voice_client
+                if vc and vc.is_connected():
+                    return vc
+            raise
         # The UDP socket needs a couple of heartbeats before latency is
         # known; inf latency means audio packets cannot reach Discord
         # (blocked UDP - e.g. Streamlit Cloud) and playback stays silent.
