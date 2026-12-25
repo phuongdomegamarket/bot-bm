@@ -298,8 +298,15 @@ class TrackerSupervisor:
         if last_activity is None:
             last_activity = started
         wait_until = stats.get("wait_until_mono") or 0.0
+        # An intentional tracker wait (GW200 storm backoff up to 8 min) IS
+        # progress: cancelling it mid-sleep made the child raise
+        # CancelledError through `await child`, and that path is what
+        # triggered the dead supervisor on 3.10. The tracker's own
+        # _recover/_call paths own every re-login and retry decision.
+        if wait_until > now:
+            return False
         # A new/resumed child cannot rely on activity recorded before it started.
-        deadline = max(started, float(last_activity), float(wait_until)) + self.stuck_timeout
+        deadline = max(started, float(last_activity)) + self.stuck_timeout
         return now > deadline
 
     async def _restart_wait(self) -> None:
@@ -365,7 +372,15 @@ class TrackerSupervisor:
                     reason = "task poll tự kết thúc ngoài dự kiến"
             except asyncio.CancelledError:
                 current = asyncio.current_task()
-                outer_cancelled = current is not None and current.cancelling()
+                # Task.cancelling() only exists on Python 3.11+; the Streamlit
+                # cloud runs 3.10, where the bare call raised AttributeError
+                # out of this handler, killed the supervisor task, and froze
+                # polling for hours (2026-12-25 03:12 log). getattr keeps the
+                # same decision (stop only when the OUTER was really cancelled)
+                # on every Python version.
+                outer_cancelled = bool(
+                    current is not None and getattr(current, "cancelling", lambda: 0)()
+                )
                 if self._stopping or outer_cancelled:
                     if not child.done():
                         child.cancel()
@@ -377,9 +392,12 @@ class TrackerSupervisor:
                 if reason is None:
                     reason = "task poll bị cancelled"
             except Exception as exc:
-                reason = f"task poll lỗi: {type(exc).__name__}: {exc}"
+                # Belt and braces: any other error escaping the handler (the
+                # 2026-12-25 AttributeError did, before the getattr fix) must
+                # become a logged restart, never a dead supervisor.
+                reason = f"supervisor handler lỗi: {type(exc).__name__}: {exc}"
                 detail = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
-                self.log("error", f"Tracker task died\n{detail[-3500:]}")
+                self.log("error", f"Supervisor handler lỗi\n{detail[-3500:]}")
             finally:
                 self._child_task = None
 
